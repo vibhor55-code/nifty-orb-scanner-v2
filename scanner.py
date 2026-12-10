@@ -6,13 +6,18 @@ import yfinance as yf
 import pandas as pd
 
 IST = pytz.timezone("Asia/Kolkata")
+WATCHLIST_FILE = "daily_watchlist.csv"
 
 # Load credentials from GitHub Actions Secrets
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 
-# Nifty 50 and high-liquidity F&O stocks
-WATCHLIST = [
+# Stop-loss risk guardrails (percentage of entry price)
+MIN_RISK_PCT = 0.15
+MAX_RISK_PCT = 2.00
+
+# Fallback universe used if daily_watchlist.csv is missing or empty
+FALLBACK_WATCHLIST = [
     "RELIANCE.NS", "TCS.NS", "HDFCBANK.NS", "ICICIBANK.NS", "BHARTIARTL.NS",
     "SBIN.NS", "INFY.NS", "LICI.NS", "ITC.NS", "HINDUNILVR.NS",
     "LT.NS", "BAJFINANCE.NS", "HCLTECH.NS", "MARUTI.NS", "SUNPHARMA.NS",
@@ -28,6 +33,36 @@ WATCHLIST = [
     "TVSMOTOR.NS", "CHOLAFIN.NS", "SHRIRAMFIN.NS", "PFC.NS", "RECLTD.NS",
     "GAIL.NS", "VEDL.NS", "TATASTEEL.NS", "JSWSTEEL.NS"
 ]
+
+
+def load_watchlist():
+    """Load daily high-delivery stocks from CSV, or fall back to default universe."""
+    metadata = {}
+    if os.path.exists(WATCHLIST_FILE):
+        try:
+            df = pd.read_csv(WATCHLIST_FILE)
+            if not df.empty and "SYMBOL" in df.columns:
+                tickers = []
+                for _, row in df.iterrows():
+                    raw_sym = str(row["SYMBOL"]).strip().upper()
+                    if not raw_sym:
+                        continue
+                    ticker = raw_sym if raw_sym.endswith(".NS") else f"{raw_sym}.NS"
+                    tickers.append(ticker)
+                    metadata[ticker] = {
+                        "deliv_pct": row.get("DELIV_PER"),
+                        "deliv_ratio": row.get("DELIV_RATIO"),
+                        "chg_5d": row.get("CHG_5D_PCT"),
+                        "turnover_cr": row.get("TURNOVER_CR")
+                    }
+                if tickers:
+                    print(f"Loaded {len(tickers)} high-delivery stocks from {WATCHLIST_FILE}.")
+                    return tickers, metadata, "NSE Delivery"
+        except Exception as exc:
+            print(f"Failed to read {WATCHLIST_FILE}: {exc}")
+
+    print(f"Using fallback watchlist ({len(FALLBACK_WATCHLIST)} stocks).")
+    return FALLBACK_WATCHLIST, metadata, "Fallback F&O"
 
 
 def send_telegram_alert(message: str) -> None:
@@ -62,7 +97,7 @@ def analyze_stock(symbol: str, df: pd.DataFrame, now_ist: datetime.datetime):
     else:
         df.index = df.index.tz_convert(IST)
 
-    # Keep only today's session data to avoid stale or holiday alerts
+    # Keep only today's session data to prevent stale or holiday alerts
     df = df[df.index.date == now_ist.date()]
     if df.empty:
         return None
@@ -121,7 +156,9 @@ def analyze_stock(symbol: str, df: pd.DataFrame, now_ist: datetime.datetime):
             entry = curr_close
             stop_loss = min(float(curr["Low"]), float(prev["Low"]))
             risk = entry - stop_loss
-            if risk > 0:
+            risk_pct = (risk / entry) * 100.0 if entry > 0 else 0.0
+
+            if MIN_RISK_PCT <= risk_pct <= MAX_RISK_PCT:
                 signal = {
                     "symbol": symbol.replace(".NS", ""),
                     "side": "LONG 🟢",
@@ -130,7 +167,7 @@ def analyze_stock(symbol: str, df: pd.DataFrame, now_ist: datetime.datetime):
                     "entry": round(entry, 2),
                     "sl": round(stop_loss, 2),
                     "target": round(entry + 1.5 * risk, 2),
-                    "risk_pct": round((risk / entry) * 100, 2),
+                    "risk_pct": round(risk_pct, 2),
                     "vol_ratio": vol_ratio
                 }
 
@@ -139,7 +176,9 @@ def analyze_stock(symbol: str, df: pd.DataFrame, now_ist: datetime.datetime):
             entry = curr_close
             stop_loss = max(float(curr["High"]), float(prev["High"]))
             risk = stop_loss - entry
-            if risk > 0:
+            risk_pct = (risk / entry) * 100.0 if entry > 0 else 0.0
+
+            if MIN_RISK_PCT <= risk_pct <= MAX_RISK_PCT:
                 signal = {
                     "symbol": symbol.replace(".NS", ""),
                     "side": "SHORT 🔴",
@@ -148,11 +187,37 @@ def analyze_stock(symbol: str, df: pd.DataFrame, now_ist: datetime.datetime):
                     "entry": round(entry, 2),
                     "sl": round(stop_loss, 2),
                     "target": round(entry - 1.5 * risk, 2),
-                    "risk_pct": round((risk / entry) * 100, 2),
+                    "risk_pct": round(risk_pct, 2),
                     "vol_ratio": vol_ratio
                 }
 
     return signal
+
+
+def format_alert(res: dict, meta: dict, source_tag: str) -> str:
+    delivery_line = ""
+    if meta and pd.notna(meta.get("deliv_pct")) and pd.notna(meta.get("deliv_ratio")):
+        chg_str = ""
+        if pd.notna(meta.get("chg_5d")):
+            chg_val = float(meta["chg_5d"])
+            chg_str = f" | 5D: {chg_val:+.1f}%"
+        delivery_line = (
+            f"📦 *Delivery:* {float(meta['deliv_pct']):.1f}% "
+            f"({float(meta['deliv_ratio']):.1f}x 5D Avg{chg_str})\n"
+        )
+
+    return (
+        f"🚀 *[ORB V2 - {source_tag}] 15m ORB + 5m Breakout*\n\n"
+        f"📌 *Stock:* `{res['symbol']}`\n"
+        f"📊 *Direction:* {res['side']}\n"
+        f"🕒 *Candle:* {res['time']} IST\n"
+        f"🎯 *ORB Level:* ₹{res['orb_level']:.2f}\n"
+        f"📈 *Volume:* {res['vol_ratio']}x (5-bar avg)\n"
+        f"{delivery_line}\n"
+        f"💰 *Entry:* ₹{res['entry']}\n"
+        f"🛑 *Stop-Loss:* ₹{res['sl']} ({res['risk_pct']}%)\n"
+        f"✅ *Target (1:1.5):* ₹{res['target']}"
+    )
 
 
 def main() -> None:
@@ -164,10 +229,11 @@ def main() -> None:
         print(f"Outside active scan window ({now_ist.strftime('%H:%M')} IST). Exiting.")
         return
 
-    print(f"Scanning {len(WATCHLIST)} stocks at {now_ist.strftime('%H:%M:%S')} IST...")
+    watchlist, metadata, source_tag = load_watchlist()
+    print(f"Scanning {len(watchlist)} stocks ({source_tag}) at {now_ist.strftime('%H:%M:%S')} IST...")
 
     raw_data = yf.download(
-        tickers=WATCHLIST,
+        tickers=watchlist,
         period="1d",
         interval="5m",
         group_by="ticker",
@@ -183,7 +249,7 @@ def main() -> None:
     available_tickers = set(raw_data.columns.get_level_values(0)) if is_multi else set()
 
     alerts_sent = 0
-    for ticker in WATCHLIST:
+    for ticker in watchlist:
         try:
             if is_multi and ticker not in available_tickers:
                 continue
@@ -193,17 +259,7 @@ def main() -> None:
 
             if res:
                 alerts_sent += 1
-                msg = (
-                    f"🚀 *[ORB V2 - Nifty F&O] 15m ORB + 5m Breakout*\n\n"
-                    f"📌 *Stock:* `{res['symbol']}`\n"
-                    f"📊 *Direction:* {res['side']}\n"
-                    f"🕒 *Candle:* {res['time']} IST\n"
-                    f"🎯 *ORB Level:* ₹{res['orb_level']:.2f}\n"
-                    f"📈 *Volume:* {res['vol_ratio']}x (5-bar avg)\n\n"
-                    f"💰 *Entry:* ₹{res['entry']}\n"
-                    f"🛑 *Stop-Loss:* ₹{res['sl']} ({res['risk_pct']}%)\n"
-                    f"✅ *Target (1:1.5):* ₹{res['target']}"
-                )
+                msg = format_alert(res, metadata.get(ticker, {}), source_tag)
                 send_telegram_alert(msg)
                 print(f"Alert sent: {res['symbol']} | {res['side']} | {res['time']} IST")
         except Exception as exc:
